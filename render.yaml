@@ -2,19 +2,13 @@ services:
   - type: web
     name: stock-ledger
     runtime: python
-    plan: starter
-    numInstances: 1
+    # Demo only: local SQLite data is ephemeral on a free instance.
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python main.py
     healthCheckPath: /api/auth/state
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.8
-      - key: STOCK_DATA_DIR
-        value: /var/data
       - key: FORWARDED_ALLOW_IPS
         value: "*"
-    disk:
-      name: stock-data
-      mountPath: /var/data
-      sizeGB: 1
