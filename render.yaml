@@ -6,8 +6,10 @@ services:
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python main.py
-    healthCheckPath: /api/auth/state
+    healthCheckPath: /healthz
     envVars:
+      - key: DATABASE_URL
+        sync: false
       - key: PYTHON_VERSION
         value: 3.12.8
       - key: FORWARDED_ALLOW_IPS

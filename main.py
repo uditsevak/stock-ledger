@@ -73,13 +73,14 @@ if _SETTINGS_ERROR:
     log.error(_SETTINGS_ERROR)
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
+if os.environ.get("RENDER") and not (DATABASE_URL or "").strip():
+    raise RuntimeError("Set DATABASE_URL to the Neon PostgreSQL connection string in Render's Environment settings.")
 if DATABASE_URL is not None:
     url = make_url(DATABASE_URL.strip())
     if url.drivername not in {"postgres", "postgresql", "postgresql+psycopg"}:
         raise ValueError("DATABASE_URL must be a PostgreSQL connection string")
     engine = create_engine(url.set(drivername="postgresql+psycopg"), pool_pre_ping=True,
                            connect_args={"prepare_threshold": None})
-    log.info("Using PostgreSQL for ledger storage")
 else:
     engine = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False})
 
@@ -1128,6 +1129,12 @@ def start_session(s: Session, u: User, request: Request, response: Response) -> 
     return user_view(u)
 
 
+@app.get("/healthz")
+def health():
+    # Startup checks database connectivity. Keep idle probes from waking Neon.
+    return {"status": "ok"}
+
+
 @app.get("/api/auth/state")
 def auth_state(request: Request, s: Session = Depends(get_session)):
     """Everything the login screen needs. Names only, no roles."""
@@ -1520,6 +1527,8 @@ def init_db():
 
 
 init_db()  # runs on import, so tables exist before the first request
+if engine.dialect.name == "postgresql":
+    log.info("PostgreSQL ledger ready")
 ensure_setup_code()
 if engine.dialect.name == "sqlite" or OFFSITE_DIR:
     threading.Thread(target=_backup_loop, daemon=True).start()
