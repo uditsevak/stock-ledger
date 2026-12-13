@@ -28,6 +28,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field as PField, ValidationError
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy import delete, event, func
 from sqlalchemy.engine import make_url
 from sqlmodel import Session, SQLModel, create_engine, select
@@ -151,11 +152,17 @@ def token_hash(token: str) -> str:
 
 
 def user_for_token(s: Session, token: Optional[str]) -> Optional[User]:
-    row = s.get(LoginSession, token_hash(token)) if token else None
-    if not row or row.created_at < datetime.now() - timedelta(days=SESSION_DAYS):
+    if not token:
         return None
-    u = s.get(User, row.user_id)
-    return u if u and u.active else None
+    return s.exec(select(User).join(LoginSession, LoginSession.user_id == User.id)
+                  .where(LoginSession.token_hash == token_hash(token),
+                         LoginSession.created_at >= datetime.now() - timedelta(days=SESSION_DAYS),
+                         User.active.is_(True))).first()
+
+
+def session_user(token: Optional[str]) -> Optional[User]:
+    with Session(engine) as s:
+        return user_for_token(s, token)
 
 
 NO_PERM = {
@@ -186,8 +193,7 @@ async def require_login(request: Request):
     path = request.url.path
     if not path.startswith("/api/") or path.startswith("/api/auth/"):
         return
-    with Session(engine) as s:
-        u = user_for_token(s, request.cookies.get(COOKIE))
+    u = await run_in_threadpool(session_user, request.cookies.get(COOKIE))
     if not u:
         bad("Please log in.", 401)
     need = needed_perms(request.method, path)
@@ -395,20 +401,32 @@ def lot_received(s: Session, lot_ids=None) -> dict:
     return out
 
 
-def lot_view(s: Session, lot: LabourLot, rec: Optional[dict] = None) -> dict:
-    if rec is None:
-        rec = lot_received(s, [lot.id]).get(lot.id, {})
+def lot_views(s: Session, stmt):
+    rows = s.execute(stmt.add_columns(Item, Vendor.name, Material.name)
+                  .join(Item, Item.id == LabourLot.item_id)
+                  .outerjoin(Vendor, Vendor.id == LabourLot.vendor_id)
+                  .join(Material, Material.id == Item.material_id)).all()
+    if not rows:
+        return []
+    received = lot_received(s, [row[0].id for row in rows])
+    return [format_lot(lot, item, vendor, material, received.get(lot.id, {}))
+            for lot, item, vendor, material in rows]
+
+
+def lot_view(s: Session, lot: LabourLot) -> dict:
+    return lot_views(s, select(LabourLot).where(LabourLot.id == lot.id))[0]
+
+
+def format_lot(lot, item, vendor_name, material_name, rec):
     recv, scrap = rec.get("RECV", 0.0), rec.get("SCRAP", 0.0)
     burn = lot.burn_qty if lot.status == LotStatus.CLOSED else 0.0
     pending = 0.0 if lot.status != LotStatus.OPEN else q3(lot.qty_out - recv - scrap)
-    item, vendor = s.get(Item, lot.item_id), s.get(Vendor, lot.vendor_id)
-    mat = s.get(Material, item.material_id)
     end = lot.closed_date or date.today()
     return {
         "id": lot.id, "challan_no": lot.challan_no, "status": lot.status,
-        "vendor_id": lot.vendor_id, "vendor_name": vendor.name if vendor else "?",
+        "vendor_id": lot.vendor_id, "vendor_name": vendor_name if vendor_name is not None else "?",
         "item_id": lot.item_id, "item_name": item.name, "spec": item_spec(item),
-        "material_name": mat.name, "unit": item.unit,
+        "material_name": material_name, "unit": item.unit,
         "date_out": lot.date_out.isoformat(), "qty_out": q3(lot.qty_out),
         "recv_in": recv, "scrap_in": scrap, "burn": q3(burn), "pending": pending,
         "burn_pct": round(burn / lot.qty_out * 100, 2) if lot.qty_out and burn else 0.0,
@@ -427,32 +445,48 @@ def ensure_lot(s: Session, lot: LabourLot):
             f"{fmt(lot.qty_out)} kg sent.")
 
 
+def entry_views(s: Session, stmt):
+    # Fetch related names once and keep each movement query within SQLite's bind limit.
+    stmt = (stmt.add_columns(Party.name, Vendor.name, LabourLot, User.name, Item)
+            .outerjoin(Party, Party.id == Entry.party_id)
+            .outerjoin(Vendor, Vendor.id == Entry.vendor_id)
+            .outerjoin(LabourLot, LabourLot.id == Entry.lot_id)
+            .outerjoin(User, User.id == Entry.deleted_by)
+            .outerjoin(Item, Item.id == LabourLot.item_id))
+    for batch in s.execute(stmt).partitions(500):
+        lines = {row[0].id: [] for row in batch}
+        movements = (select(Movement, Item.name, Item.unit)
+                     .join(Item, Item.id == Movement.item_id)
+                     .where(Movement.entry_id.in_(list(lines))).order_by(Movement.id))
+        for movement, name, unit in s.exec(movements):
+            lines[movement.entry_id].append({"item_id": movement.item_id, "item_name": name,
+                                             "unit": unit, "qty": q3(movement.qty), "role": movement.role})
+        for entry, party, vendor, lot, deleted_by, lot_item in batch:
+            yield format_entry(entry, party, vendor, lot, deleted_by, lot_item, lines[entry.id])
+
+
 def entry_view(s: Session, e: Entry) -> dict:
-    party = s.get(Party, e.party_id) if e.party_id else None
-    vendor = s.get(Vendor, e.vendor_id) if e.vendor_id else None
-    lot = s.get(LabourLot, e.lot_id) if e.lot_id else None
-    lines = []
-    for m in s.exec(select(Movement).where(Movement.entry_id == e.id)).all():
-        it = s.get(Item, m.item_id)
-        lines.append({"item_id": m.item_id, "item_name": it.name,
-                      "unit": it.unit, "qty": q3(m.qty), "role": m.role})
+    return next(entry_views(s, select(Entry).where(Entry.id == e.id)))
+
+
+def format_entry(e, party_name, vendor_name, lot, deleted_by, lot_item, lines):
     v = {
         "id": e.id, "entry_type": e.entry_type, "date": e.date.isoformat(),
-        "party_id": e.party_id, "party_name": party.name if party else None,
-        "vendor_id": e.vendor_id, "vendor_name": vendor.name if vendor else None,
+        "party_id": e.party_id, "party_name": party_name,
+        "vendor_id": e.vendor_id, "vendor_name": vendor_name,
         "lot_id": e.lot_id, "challan_no": lot.challan_no if lot else None,
         "ref_no": e.ref_no, "hsn": e.hsn, "remarks": e.remarks, "lines": lines,
         "created_at": e.created_at.isoformat(timespec="seconds"),
         "updated_at": e.updated_at.isoformat(timespec="seconds") if e.updated_at else None,
         "deleted_at": e.deleted_at.isoformat(timespec="seconds") if e.deleted_at else None,
         "delete_reason": e.delete_reason,
-        "deleted_by": (s.get(User, e.deleted_by).name if e.deleted_by and s.get(User, e.deleted_by) else None),
+        "deleted_by": deleted_by,
         "is_opening": False, "closes_lot": False, "burn": 0.0,
     }
     if e.entry_type == EntryType.LABOUR_OUT and lot:
         v["is_opening"] = lot.is_opening
         if lot.is_opening:
-            it = s.get(Item, lot.item_id)
+            it = lot_item
             v["lines"] = [{"item_id": it.id, "item_name": it.name,
                            "unit": it.unit, "qty": -q3(lot.qty_out), "role": "OUT"}]
         v["lot_status"] = lot.status
@@ -856,8 +890,9 @@ def list_entries(
         stmt = stmt.where(Entry.vendor_id == vendor_id)
     stmt = stmt.order_by(Entry.date.desc(), Entry.id.desc())
     out, needle = [], (q or "").strip().lower()
-    for e in s.exec(stmt).all():
-        v = entry_view(s, e)
+    if not item_id and not needle:
+        stmt = stmt.limit(limit)
+    for v in entry_views(s, stmt):
         if item_id and not any(l["item_id"] == item_id for l in v["lines"]):
             continue
         if needle:
@@ -887,9 +922,7 @@ def list_lots(vendor_id: Optional[int] = None, status: Optional[str] = "OPEN",
         stmt = stmt.where(LabourLot.vendor_id == vendor_id)
     if status and status != "ALL":
         stmt = stmt.where(LabourLot.status == status)
-    lots = s.exec(stmt.order_by(LabourLot.date_out, LabourLot.id)).all()
-    rec = lot_received(s, [l.id for l in lots])
-    return [lot_view(s, l, rec.get(l.id, {})) for l in lots]
+    return lot_views(s, stmt.order_by(LabourLot.date_out, LabourLot.id))
 
 
 def item_rows(s: Session) -> list:
@@ -905,10 +938,8 @@ def item_rows(s: Session) -> list:
 @app.get("/api/stock")
 def get_stock(s: Session = Depends(get_session)):
     items = item_rows(s)
-    lots = s.exec(select(LabourLot).where(LabourLot.status == LotStatus.OPEN)
-                  .order_by(LabourLot.date_out)).all()
-    rec = lot_received(s, [l.id for l in lots])
-    return {"items": items, "with_vendors": [lot_view(s, l, rec.get(l.id, {})) for l in lots]}
+    stmt = select(LabourLot).where(LabourLot.status == LotStatus.OPEN).order_by(LabourLot.date_out)
+    return {"items": items, "with_vendors": lot_views(s, stmt)}
 
 
 @app.get("/api/meta")
@@ -1297,12 +1328,10 @@ def report_reconciliation(date_from: date, date_to: date, s: Session = Depends(g
 @app.get("/api/reports/vendor-pending")
 def report_vendor_pending(s: Session = Depends(get_session)):
     """Material with vendors right now, by how long it has been out."""
-    lots = s.exec(select(LabourLot).where(LabourLot.status == LotStatus.OPEN)
-                  .order_by(LabourLot.date_out, LabourLot.id)).all()
-    rec = lot_received(s, [l.id for l in lots])
+    stmt = (select(LabourLot).where(LabourLot.status == LotStatus.OPEN)
+                  .order_by(LabourLot.date_out, LabourLot.id))
     rows = []
-    for l in lots:
-        v = lot_view(s, l, rec.get(l.id, {}))
+    for v in lot_views(s, stmt):
         rows.append({"vendor": v["vendor_name"], "challan_no": v["challan_no"], "date_out": v["date_out"],
                      "item": v["item_name"], "sent": v["qty_out"], "received": q3(v["recv_in"] + v["scrap_in"]),
                      "pending": v["pending"], "days_out": v["days_out"],
@@ -1332,14 +1361,12 @@ def report_vendor_pending(s: Session = Depends(get_session)):
 def report_burn(date_from: date, date_to: date, s: Session = Depends(get_session)):
     """Loss on challans closed in the period."""
     check_period(date_from, date_to)
-    lots = s.exec(select(LabourLot).where(LabourLot.status == LotStatus.CLOSED,
+    stmt = (select(LabourLot).where(LabourLot.status == LotStatus.CLOSED,
                                           LabourLot.closed_date >= date_from,
                                           LabourLot.closed_date <= date_to)
-                  .order_by(LabourLot.closed_date, LabourLot.id)).all()
-    rec = lot_received(s, [l.id for l in lots])
+                  .order_by(LabourLot.closed_date, LabourLot.id))
     rows = []
-    for l in lots:
-        v = lot_view(s, l, rec.get(l.id, {}))
+    for v in lot_views(s, stmt):
         rows.append({"vendor": v["vendor_name"], "challan_no": v["challan_no"], "material": v["material_name"],
                      "item": v["item_name"], "date_out": v["date_out"], "closed": v["closed_date"],
                      "sent": v["qty_out"], "received": v["recv_in"], "scrap": v["scrap_in"],
