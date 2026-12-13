@@ -4,6 +4,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+# Never run tests against the deployed ledger.
+os.environ.pop("DATABASE_URL", None)
+if os.environ.get("STOCK_TEST_DATABASE_URL"):
+    os.environ["DATABASE_URL"] = os.environ["STOCK_TEST_DATABASE_URL"]
 os.environ["STOCK_DATA_DIR"] = tempfile.mkdtemp()
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 

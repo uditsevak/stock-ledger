@@ -29,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field as PField, ValidationError
 from starlette.background import BackgroundTask
 from sqlalchemy import delete, event, func
+from sqlalchemy.engine import make_url
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from models import (AuditLog, Entry, EntryType, Grade, Item, ItemType, LabourLot, LoginSession,
@@ -71,15 +72,23 @@ if not log.handlers:
 if _SETTINGS_ERROR:
     log.error(_SETTINGS_ERROR)
 
-engine = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False})
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if DATABASE_URL is not None:
+    url = make_url(DATABASE_URL.strip())
+    if url.drivername not in {"postgres", "postgresql", "postgresql+psycopg"}:
+        raise ValueError("DATABASE_URL must be a PostgreSQL connection string")
+    engine = create_engine(url.set(drivername="postgresql+psycopg"), pool_pre_ping=True,
+                           connect_args={"prepare_threshold": None})
+    log.info("Using PostgreSQL for ledger storage")
+else:
+    engine = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False})
 
-
-@event.listens_for(engine, "connect")
-def _sqlite_pragmas(dbapi_conn, _):
-    cur = dbapi_conn.cursor()
-    cur.execute("PRAGMA foreign_keys=ON")
-    cur.execute("PRAGMA journal_mode=WAL")
-    cur.close()
+    @event.listens_for(engine, "connect")
+    def _sqlite_pragmas(dbapi_conn, _):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.close()
 
 
 EPS = 1e-6
@@ -1358,6 +1367,28 @@ def report_burn(date_from: date, date_to: date, s: Session = Depends(get_session
 # ---------------------------------------------------------------- backup
 
 def make_backup(path: Path) -> Path:
+    if engine.dialect.name == "postgresql":
+        # Keep downloads compatible with the desktop app, even during concurrent edits.
+        snapshot = create_engine(f"sqlite:///{path}")
+        try:
+            with engine.connect() as source, snapshot.begin() as dest:
+                source.execution_options(isolation_level="REPEATABLE READ")
+                SQLModel.metadata.create_all(dest)
+                for table in SQLModel.metadata.tables.values():
+                    rows = source.execute(table.select()).mappings()
+                    for batch in rows.partitions(500):
+                        dest.execute(table.insert(), [dict(row) for row in batch])
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        finally:
+            snapshot.dispose()
+        return path
+
+    return backup_sqlite(path)
+
+
+def backup_sqlite(path: Path) -> Path:
     src = sqlite3.connect(DB_PATH)
     dst = sqlite3.connect(path)
     with dst:
@@ -1394,7 +1425,7 @@ def copy_offsite(src: Path, keep: int = 30):
 
 
 def daily_auto_backup(keep: int = 30):
-    if not DB_PATH.exists():
+    if engine.dialect.name == "sqlite" and not DB_PATH.exists():
         return
     target = BACKUP_DIR / f"auto-{date.today().isoformat()}.db"
     if not target.exists():
@@ -1420,7 +1451,8 @@ def backup_status():
     """For the owner: are the daily copies happening, here and off-site?"""
     day = lambda paths: paths[-1].stem.removeprefix("auto-") if paths else None  # noqa: E731
     off = Path(OFFSITE_DIR) if OFFSITE_DIR else None
-    return {"last_local": day(sorted(BACKUP_DIR.glob("auto-*.db"))),
+    return {"postgres": engine.dialect.name == "postgresql",
+            "last_local": day(sorted(BACKUP_DIR.glob("auto-*.db"))),
             "offsite_dir": OFFSITE_DIR,
             "last_offsite": day(sorted(off.glob("auto-*.db"))) if off and off.is_dir() else None,
             "offsite_error": OFFSITE_ERROR["msg"]}
@@ -1447,7 +1479,7 @@ def reset_flat_item_tables():
     con.close()
     if not cols or "material_id" in cols:
         return
-    copy = make_backup(BACKUP_DIR / f"before-material-grades-{datetime.now():%Y%m%d-%H%M%S}.db")
+    copy = backup_sqlite(BACKUP_DIR / f"before-material-grades-{datetime.now():%Y%m%d-%H%M%S}.db")
     con = sqlite3.connect(DB_PATH)
     with con:
         for t in ("movement", "labourlot", "entry", "item", "auditlog"):
@@ -1474,19 +1506,23 @@ def add_missing_columns(conn):
 
 
 def init_db():
-    reset_flat_item_tables()
+    if engine.dialect.name == "sqlite":
+        reset_flat_item_tables()
     SQLModel.metadata.create_all(engine)
-    with engine.begin() as conn:
-        add_missing_columns(conn)
+    if engine.dialect.name == "sqlite":
+        with engine.begin() as conn:
+            add_missing_columns(conn)
     with Session(engine) as s:
         seed(s)
         move_received_to_finished(s)
-    daily_auto_backup()
+    if engine.dialect.name == "sqlite" or OFFSITE_DIR:
+        daily_auto_backup()
 
 
 init_db()  # runs on import, so tables exist before the first request
 ensure_setup_code()
-threading.Thread(target=_backup_loop, daemon=True).start()
+if engine.dialect.name == "sqlite" or OFFSITE_DIR:
+    threading.Thread(target=_backup_loop, daemon=True).start()
 app.mount("/", StaticFiles(directory=BASE / "static", html=True), name="static")
 
 

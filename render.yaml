@@ -2,7 +2,7 @@ services:
   - type: web
     name: stock-ledger
     runtime: python
-    # Demo only: local SQLite data is ephemeral on a free instance.
+    # Set DATABASE_URL in Render to persist the ledger in PostgreSQL.
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python main.py
