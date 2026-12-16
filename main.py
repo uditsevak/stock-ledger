@@ -869,6 +869,9 @@ def list_entries(
     date_to: Optional[date] = None,
     item_id: Optional[int] = None,
     material_id: Optional[int] = None,
+    shape_id: Optional[int] = None,
+    grade_id: Optional[int] = None,
+    bill_number: Optional[str] = None,
     party_id: Optional[int] = None,
     vendor_id: Optional[int] = None,
     q: Optional[str] = None,
@@ -889,10 +892,17 @@ def list_entries(
         stmt = stmt.where(Entry.party_id == party_id)
     if vendor_id:
         stmt = stmt.where(Entry.vendor_id == vendor_id)
-    if material_id or item_id:
+    if bill_number and bill_number.strip():
+        stmt = stmt.where(Entry.entry_type.in_([EntryType.PURCHASE, EntryType.SALE]),
+                          func.lower(Entry.ref_no).contains(bill_number.strip().lower(), autoescape=True))
+    if material_id or item_id or shape_id or grade_id:
         items = select(Item.id)
         if material_id:
             items = items.where(Item.material_id == material_id)
+        if shape_id:
+            items = items.where(Item.shape_id == shape_id)
+        if grade_id:
+            items = items.where(Item.grade_id == grade_id)
         if item_id:
             items = items.where(Item.id == item_id)
         movements = select(Movement.entry_id).where(Movement.item_id.in_(items))

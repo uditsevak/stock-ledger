@@ -79,6 +79,13 @@ def test_full_flow():
     rod_id = pur["lines"][0]["item_id"]
     assert [i["id"] for i in ok(c.get("/api/meta"))["items"] if i["name"].startswith("Brass Rod · 63/37")] == [rod_id]
 
+    filters = dict(bill_number="b-1", shape_id=rod["shape_id"], grade_id=rod["grade_id"],
+                   material_id=brass, item_id=rod_id, party_id=party["id"])
+    assert ok(c.get("/api/entries", params=filters)) == [pur]
+    for key, value in [("shape_id", shape["Sheet"]), ("grade_id", grade[(brass, "70/30")]),
+                       ("bill_number", "74072120"), ("bill_number", "%")]:
+        assert not ok(c.get("/api/entries", params={**filters, key: value}))
+
     # Labour out 200
     nc = ok(c.get("/api/labour/next-challan"))["challan_no"]
     assert nc == "LO-0001"
@@ -153,6 +160,7 @@ def test_full_flow():
     assert [e["challan_no"] for e in copper_out] == ["OLD-7"]
     receipts = ok(c.get(f"/api/entries?material_id={b_scrap}&entry_type=LABOUR_IN&limit=1"))
     assert receipts == [li1]
+    assert not ok(c.get(f"/api/entries?material_id={b_scrap}&shape_id={rod['shape_id']}&entry_type=LABOUR_IN"))
     assert not ok(c.get(f"/api/entries?material_id={copper}&item_id={rod_id}"))
     assert stock("Copper Sheet · ETP · 1.5 x 600 (Raw)") == 75.5
     err(c.post("/api/entries/labour-out", json={"date": TODAY, "vendor_id": shreya, "spec": cu_sheet, "qty": 1,
