@@ -95,7 +95,7 @@ async function api(method, url, body) {
 
 function blankLedgerFilters(item_id = null) {
   return { entry_type: '', date_from: '', date_to: '', q: '', item_id,
-    material_id: null, party_id: null, vendor_id: null, include_deleted: false };
+    material_id: null, shape_id: null, grade_id: null, bill_number: '', party_id: null, vendor_id: null, include_deleted: false };
 }
 
 document.addEventListener('alpine:init', () => {
@@ -114,7 +114,7 @@ document.addEventListener('alpine:init', () => {
     // stock
     stock: { items: [], with_vendors: [] }, stockTab: 'RAW', stockQ: '', hideZero: true,
     // ledger
-    ledger: [], lf: blankLedgerFilters(), ledgerRequest: 0,
+    ledger: [], lf: blankLedgerFilters(), draft: blankLedgerFilters(), ledgerRequest: 0,
     del: null,  // { entry, reason } while the delete sheet is open
     backupStatus: null,
     entry: null,
@@ -478,21 +478,57 @@ document.addEventListener('alpine:init', () => {
     openItemLedger(i) { this.lf = blankLedgerFilters(i.id); this.go('#/ledger'); },
 
     // ------------------------------------------------ ledger
-    get ledgerFields() {
-      const type = this.lf.entry_type;
-      return [
-        { key: 'party_id', label: 'Party', rows: this.meta.parties, types: ['PURCHASE', 'SALE'] },
-        { key: 'vendor_id', label: 'Vendor', rows: this.meta.vendors, types: ['LABOUR_OUT', 'LABOUR_IN'] },
-        { key: 'material_id', label: 'Material', rows: this.meta.materials },
-        { key: 'item_id', label: 'Stock item', rows: this.meta.items },
-      ].filter((f) => !type || !f.types || f.types.includes(type));
+    ledgerFields: [
+      ['vendor_id', 'Vendor'], ['item_id', 'Item'], ['material_id', 'Material'],
+      ['shape_id', 'Type'], ['grade_id', 'Grade'],
+    ],
+    get filterCount() {
+      return Object.keys(this.lf).filter((key) => key !== 'q' && this.lf[key]).length;
     },
-    pickLedgerField(field) {
-      const options = field.rows
-        .filter((r) => field.key !== 'item_id' || !this.lf.material_id || r.material_id === this.lf.material_id)
-        .map((r) => ({ id: r.id, label: r.name, group: '', sub: r.gstin || r.phone }));
-      this.openSheet({ title: 'Select ' + field.label.toLowerCase(), options, groups: [''],
-        empty: 'No matches found.', onPick: (id) => this.setLf(field.key, id) });
+    get ledgerSummary() {
+      const f = this.lf;
+      return [...this.ledgerFields.map(([key]) => this.ledgerValue(key, f)),
+        f.item_id && 'Stock ' + this.stockNow(f.item_id), f.bill_number && 'Bill ' + f.bill_number,
+        TYPES[f.entry_type]?.label, f.date_from && 'From ' + dmy(f.date_from),
+        f.date_to && 'To ' + dmy(f.date_to), f.include_deleted && 'Including deleted'].filter(Boolean).join(' · ');
+    },
+    ledgerValue(key, filters) {
+      if (key === 'vendor_id' && filters.party_id) return this.party(filters.party_id)?.name;
+      if (!filters[key]) return '';
+      return this.ledgerRows(key).find((r) => r.id === filters[key])?.name;
+    },
+    ledgerRows(key) {
+      return { vendor_id: this.meta.vendors, item_id: this.meta.items, material_id: this.meta.materials,
+        shape_id: this.meta.shapes, grade_id: this.meta.grades }[key];
+    },
+    matchesSpec(item) {
+      return item && ['material_id', 'shape_id', 'grade_id'].every((k) => !this.draft[k] || item[k] === this.draft[k]);
+    },
+    pickLedgerField(key, label) {
+      const d = this.draft;
+      let rows = this.ledgerRows(key);
+      if (key === 'item_id') rows = rows.filter((i) => this.matchesSpec(i));
+      if (key === 'grade_id' && d.material_id) rows = rows.filter((g) => g.material_id === d.material_id);
+      const options = rows.map((r) => ({ id: r.id, label: r.name, group: '',
+        sub: key === 'grade_id' ? this.meta.materials.find((m) => m.id === r.material_id)?.name
+          : key === 'vendor_id' ? 'Labour vendor' : '' }));
+      // Purchase suppliers and sale customers live in the separate parties table.
+      if (key === 'vendor_id') {
+        for (const p of this.meta.parties) options.push({ id: 'party-' + p.id, label: p.name, sub: 'Party', group: '' });
+      }
+      options.unshift({ id: 0, label: 'All', group: '' });
+      this.openSheet({ title: label, options, groups: [''], empty: 'No matches found.', onPick: (id) => {
+        d[key] = id || null;
+        if (key === 'vendor_id') {
+          d.party_id = typeof id === 'string' ? Number(id.slice(6)) : null;
+          if (d.party_id) d.vendor_id = null;
+        }
+        if (key === 'material_id' && id) {
+          if (!this.meta.grades.some((g) => g.id === d.grade_id && g.material_id === id)) d.grade_id = null;
+          if (rows.find((m) => m.id === id).is_scrap) d.shape_id = null;
+        }
+        if (d.item_id && !this.matchesSpec(this.item(d.item_id))) d.item_id = null;
+      } });
     },
     async loadLedger() {
       const request = ++this.ledgerRequest;
@@ -504,19 +540,6 @@ document.addEventListener('alpine:init', () => {
     updateLedger(changes) {
       Object.assign(this.lf, changes);
       this.loadLedger().catch((e) => this.showError(e));
-    },
-    setLf(k, v) {
-      // A transaction can have a party or a labour vendor, never both.
-      if (v && k === 'party_id') this.lf.vendor_id = null;
-      if (v && k === 'vendor_id') this.lf.party_id = null;
-      if (k === 'entry_type') {
-        this.lf.entry_type = v;
-        for (const key of ['party_id', 'vendor_id']) {
-          if (!this.ledgerFields.some((f) => f.key === key)) this.lf[key] = null;
-        }
-      }
-      if (k === 'material_id' && v && this.item(this.lf.item_id)?.material_id !== v) this.lf.item_id = null;
-      this.updateLedger({ [k]: v });
     },
     get ledgerGroups() {
       const g = [];
