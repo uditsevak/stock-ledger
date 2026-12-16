@@ -868,6 +868,7 @@ def list_entries(
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
     item_id: Optional[int] = None,
+    material_id: Optional[int] = None,
     party_id: Optional[int] = None,
     vendor_id: Optional[int] = None,
     q: Optional[str] = None,
@@ -888,13 +889,22 @@ def list_entries(
         stmt = stmt.where(Entry.party_id == party_id)
     if vendor_id:
         stmt = stmt.where(Entry.vendor_id == vendor_id)
+    if material_id or item_id:
+        items = select(Item.id)
+        if material_id:
+            items = items.where(Item.material_id == material_id)
+        if item_id:
+            items = items.where(Item.id == item_id)
+        movements = select(Movement.entry_id).where(Movement.item_id.in_(items))
+        # Opening challans have a displayed line but no stock movement.
+        openings = select(LabourLot.id).where(LabourLot.is_opening.is_(True), LabourLot.item_id.in_(items))
+        stmt = stmt.where(Entry.id.in_(movements) | (
+            (Entry.entry_type == EntryType.LABOUR_OUT) & Entry.lot_id.in_(openings)))
     stmt = stmt.order_by(Entry.date.desc(), Entry.id.desc())
     out, needle = [], (q or "").strip().lower()
-    if not item_id and not needle:
+    if not needle:
         stmt = stmt.limit(limit)
     for v in entry_views(s, stmt):
-        if item_id and not any(l["item_id"] == item_id for l in v["lines"]):
-            continue
         if needle:
             hay = " ".join(str(x or "") for x in (
                 v["party_name"], v["vendor_name"], v["ref_no"], v["hsn"], v["remarks"], v["challan_no"],

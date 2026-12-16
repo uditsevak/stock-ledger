@@ -488,7 +488,7 @@
 
     <!-- ============ LEDGER ============ -->
     <template x-if="route === 'ledger'">
-      <div class="space-y-3">
+      <div class="space-y-3" x-data="{ expanded: false }">
         <div class="flex gap-2 overflow-x-auto no-scrollbar -mx-4 px-4 pb-1 lg:mx-0 lg:px-0">
           <template x-for="t in [['','All'],['PURCHASE','Purchase'],['LABOUR_OUT','Labour Out'],['LABOUR_IN','Labour In'],['SALE','Sale'],['OPENING','Opening']]" :key="t[0]">
             <button @click="setLf('entry_type', t[0])" class="seg"
@@ -501,12 +501,41 @@
           <input type="date" class="inp h-12 text-base" :value="lf.date_from" @change="setLf('date_from', $event.target.value)" aria-label="From date">
           <input type="date" class="inp h-12 text-base" :value="lf.date_to" @change="setLf('date_to', $event.target.value)" aria-label="To date">
         </div>
-        <input type="search" class="inp h-12 text-base lg:max-w-md" placeholder="Search party, vendor, bill, challan…" :value="lf.q"
-               @input.debounce.400ms="setLf('q', $event.target.value)">
+        <div class="flex gap-2 min-w-0 flex-1">
+          <input type="search" class="inp min-w-0 h-12 text-base lg:max-w-md" placeholder="Search ledger…" aria-label="Search ledger"
+                 x-model="lf.q" @input.debounce.400ms="updateLedger({})">
+          <button class="seg h-12 rounded-xl inline-flex items-center gap-2 shrink-0" :class="expanded && 'seg-on'"
+                  :aria-expanded="expanded" aria-controls="ledger-filters" @click="expanded = !expanded">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg>
+            Filters
+          </button>
         </div>
-        <div x-show="lf.item_id" class="flex items-center justify-between card px-4 py-2">
-          <span class="text-sm">Item: <b x-text="itemName(lf.item_id)"></b> · stock <b x-text="stockNow(lf.item_id)"></b></span>
-          <button class="link -mr-2" @click="setLf('item_id', null)">Clear</button>
+        </div>
+        <div id="ledger-filters" x-show="expanded" class="card p-4 space-y-3">
+          <div class="flex flex-wrap gap-2">
+            <template x-for="p in [['Today', meta.today, meta.today], ...periods().slice(0, 3)]" :key="p[0]">
+              <button class="seg" :class="lf.date_from === p[1] && lf.date_to === p[2] && 'seg-on'"
+                      @click="updateLedger({ date_from: p[1], date_to: p[2] })" x-text="p[0]"></button>
+            </template>
+          </div>
+          <div class="grid grid-cols-2 lg:grid-cols-4 gap-2">
+            <template x-for="f in ledgerFields" :key="f.key">
+              <button class="pick min-w-0 justify-between gap-2" @click="pickLedgerField(f)" aria-haspopup="dialog">
+                <span class="truncate text-sm font-medium" x-text="f.label"></span>
+                <svg class="w-4 h-4 shrink-0 text-zinc-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+            </template>
+          </div>
+        </div>
+        <div class="flex items-center flex-wrap gap-2" x-show="Object.values(lf).some(Boolean)">
+          <template x-for="f in ledgerFields.filter(f => lf[f.key])" :key="f.key">
+            <button class="seg inline-flex items-center gap-2 max-w-full" @click="setLf(f.key, null)" :aria-label="'Clear ' + f.label">
+              <span class="truncate" x-text="f.label + ': ' + (f.rows.find(r => r.id === lf[f.key])?.name || '')"></span>
+              <span x-show="f.key === 'item_id'" x-text="'Stock ' + stockNow(lf.item_id)"></span>
+              <span aria-hidden="true">×</span>
+            </button>
+          </template>
+          <button class="link" @click="updateLedger(blankLedgerFilters())">Clear all</button>
         </div>
 
         <div class="space-y-3 lg:hidden">

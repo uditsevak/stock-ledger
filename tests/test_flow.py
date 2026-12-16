@@ -148,6 +148,12 @@ def test_full_flow():
     assert op["lines"][0]["item_name"] == "Brass Scrap"
     ok(c.post("/api/entries/labour-out", json={"date": TODAY, "vendor_id": shreya, "spec": cu_sheet, "qty": 30,
                                                 "is_opening": True, "challan_no": "OLD-7"}))
+    # Match the displayed lines, including opening challans and multi-line receipts.
+    copper_out = ok(c.get(f"/api/entries?material_id={copper}&vendor_id={shreya}&entry_type=LABOUR_OUT"))
+    assert [e["challan_no"] for e in copper_out] == ["OLD-7"]
+    receipts = ok(c.get(f"/api/entries?material_id={b_scrap}&entry_type=LABOUR_IN&limit=1"))
+    assert receipts == [li1]
+    assert not ok(c.get(f"/api/entries?material_id={copper}&item_id={rod_id}"))
     assert stock("Copper Sheet · ETP · 1.5 x 600 (Raw)") == 75.5
     err(c.post("/api/entries/labour-out", json={"date": TODAY, "vendor_id": shreya, "spec": cu_sheet, "qty": 1,
                                                  "challan_no": "old-7"}), "already used")
