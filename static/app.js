@@ -292,10 +292,6 @@ document.addEventListener('alpine:init', () => {
     specItem(k) {
       const f = this.form[k], m = this.specMat(k);
       if (this.specMissing(k)) return null;
-      if (this.route === 'labour-out' && this.specOut(k) && !m.is_scrap && !sizeKey(f.size)) {
-        const choices = this.sizeChips(k);
-        return choices.find((i) => !i.size_key) || (choices.length === 1 ? choices[0] : null);
-      }
       return this.findItem(m.is_scrap ? { material_id: m.id, type: 'SCRAP', shape_id: null, grade_id: null, key: '' }
         : { material_id: m.id, type: f.stage, shape_id: f.shape_id, grade_id: f.grade_id || null, key: sizeKey(f.size) });
     },
@@ -306,10 +302,6 @@ document.addEventListener('alpine:init', () => {
     // the line under the picker when sending out: stock, or what to do next
     specStatus(k) {
       const f = this.form[k], m = this.specMat(k), it = this.specItem(k);
-      if (this.route === 'labour-out' && !m.is_scrap && !sizeKey(f.size)) {
-        if (it) return { text: `${it.size ? 'Using ' + it.size : 'No size'} · ${num(this.available(it.id))} ${it.unit} in stock`, warn: false };
-        if (this.sizeChips(k).length > 1) return { text: 'Several sizes are in stock. Select the size being sent.', warn: true };
-      }
       if (it && this.available(it.id) > 0.0005) return { text: `In stock: ${num(this.available(it.id))} ${it.unit}`, warn: false };
       if (!m.is_scrap && !f.size.trim() && this.sizeChips(k).length) return { text: 'Tap a size above, or type one.', warn: false };
       if (m.is_scrap) return { text: `No ${m.name} in stock.`, warn: true };
@@ -484,11 +476,6 @@ document.addEventListener('alpine:init', () => {
           if (!(f.qty > 0)) throw new Error('Enter quantity.');
           if (this.specOut('spec')) {
             const it = this.specItem('spec');
-            if (r === 'labour-out' && !sizeKey(f.spec.size)) {
-              if (!it && this.sizeChips('spec').length > 1) throw new Error(this.specStatus('spec').text);
-              // Prevent a stock change from silently switching the size at save time.
-              f.expected_item_id = it?.id;
-            }
             if (!it || f.qty > this.available(it.id) + 0.0005)
               throw new Error(it ? `Only ${num(this.available(it.id))} ${it.unit} of ${it.name} in stock.` : 'None of this material, type, grade and size is in stock. Check the size.');
           }

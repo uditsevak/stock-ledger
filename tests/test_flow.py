@@ -331,32 +331,3 @@ def test_purchase_multiple_items():
     ok(rm(c, sale["id"]))
     ok(rm(c, bill["id"]))
     assert (stock(a), stock(b)) == (0, 0)
-
-
-def test_optional_labour_size():
-    m, mat, shape, grade = masters()
-    spec = {"material_id": mat["Copper"], "shape_id": shape["Strip"], "stage": "RAW",
-            "grade_id": grade[(mat["Copper"], "DLP")]}
-    out = {"date": TODAY, "vendor_id": m["vendors"][0]["id"], "spec": spec, "qty": 4}
-    url = "/api/entries/labour-out"
-
-    def add(size):
-        entry = ok(c.post("/api/entries/opening", json={"date": TODAY, "spec": {**spec, "size": size}, "qty": 6}))
-        return entry["lines"][0]["item_id"]
-
-    only = add("20mm")
-    sent = ok(c.post(url, json=out))
-    assert sent["lines"][0]["item_id"] == only
-    received = ok(c.post("/api/entries/labour-in", json={"date": TODAY, "lot_id": sent["lot_id"],
-                                                        "recv": spec, "recv_qty": 4, "close": True}))
-    assert received["lines"][0]["item_name"] == "Copper Strip · DLP (Finished)"
-    other = add("30mm")
-    err(c.post(url, json=out), "several sizes")
-    unsized = add("")
-    err(c.post(url, json={**out, "expected_item_id": only}), "sizes changed")
-    sent = ok(c.post(url, json={**out, "qty": 6}))
-    assert sent["lines"][0]["item_id"] == unsized
-    assert ok(c.put(f"/api/entries/{sent['id']}", json=out))["lines"][0]["item_id"] == unsized
-    err(c.post(url, json=out), "not enough stock")
-    explicit = ok(c.post(url, json={**out, "spec": {**spec, "size": "30 mm"}}))
-    assert explicit["lines"][0]["item_id"] == other

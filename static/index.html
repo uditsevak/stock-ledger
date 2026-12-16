@@ -1061,10 +1061,7 @@
           </div>
         </div>
         <div>
-          <div class="flex items-center justify-between">
-            <label class="lbl">Size<span class="font-normal text-zinc-500" x-show="route === 'labour-in' || route === 'labour-out'"> (optional)</span></label>
-            <button type="button" class="link mb-1" x-show="route.startsWith('labour-') && form.$K.size" @click="form.$K.size = ''">Clear size</button>
-          </div>
+          <label class="lbl">Size</label>
           <input type="text" class="inp lg:max-w-sm" x-model="form.$K.size" placeholder="e.g. 12 mm or 25 x 3" autocomplete="off" maxlength="40">
           <div x-show="sizeChips('$K').length" class="mt-2">
             <div class="text-xs text-zinc-500 mb-1" x-text="specOut('$K') ? 'In stock, tap one:' : 'Used before, tap to reuse:'"></div>

@@ -573,7 +573,6 @@ class LabourOutBody(BaseModel):
     date: Date
     vendor_id: int
     spec: Spec
-    expected_item_id: Optional[int] = None
     qty: float = PField(gt=0)
     challan_no: str = REF
     hsn: str = HSN
@@ -658,37 +657,10 @@ def write_simple(s: Session, e: Entry, etype: str, b) -> Entry:
     return e
 
 
-def labour_out_item(s: Session, b: LabourOutBody, lot: Optional[LabourLot]) -> Item:
-    """A blank size prefers unsized stock, then a single unambiguous size."""
-    sp = b.spec
-    if b.is_opening or sp.size.strip() or not sp.shape_id:
-        return resolve_item(s, sp)
-    candidates = s.exec(select(Item).where(
-        Item.material_id == sp.material_id, Item.type == sp.stage,
-        Item.shape_id == sp.shape_id, _is(Item.grade_id, sp.grade_id))).all()
-    if not candidates:
-        return resolve_item(s, sp)
-    stock = stock_map(s, [i.id for i in candidates])
-    # The existing movement will be replaced when editing this challan.
-    if lot and not lot.is_opening:
-        stock[lot.item_id] = stock.get(lot.item_id, 0) + lot.qty_out
-    available = [i for i in candidates if stock.get(i.id, 0) > EPS]
-    unsized = next((i for i in available if not i.size_key), None)
-    if unsized:
-        return unsized
-    if len(available) > 1:
-        bad("Several sizes are in stock. Select the size being sent.")
-    if available:
-        return available[0]
-    return resolve_item(s, sp)
-
-
 def write_labour_out(s: Session, e: Entry, b: LabourOutBody, lot: Optional[LabourLot]) -> Entry:
     check_date(b.date)
     vendor = get_vendor(s, b.vendor_id)
-    item = labour_out_item(s, b, lot)
-    if b.expected_item_id is not None and b.expected_item_id != item.id:
-        bad("Available sizes changed. Refresh stock and select the size again.")
+    item = resolve_item(s, b.spec)
     challan = (b.challan_no or "").strip() or next_challan(s)
     dup = s.exec(select(LabourLot).where(func.lower(LabourLot.challan_no) == challan.lower(),
                                          LabourLot.status != LotStatus.CANCELLED)).first()
