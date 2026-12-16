@@ -26,7 +26,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Respo
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field as PField, ValidationError
+from pydantic import BaseModel, Field as PField, ValidationError, model_validator
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy import delete, event, func
@@ -483,6 +483,8 @@ def format_entry(e, party_name, vendor_name, lot, deleted_by, lot_item, lines):
         "deleted_by": deleted_by,
         "is_opening": False, "closes_lot": False, "burn": 0.0,
     }
+    if e.entry_type == EntryType.PURCHASE:
+        v["total_qty"] = q3(sum(line["qty"] for line in lines))
     if e.entry_type == EntryType.LABOUR_OUT and lot:
         v["is_opening"] = lot.is_opening
         if lot.is_opening:
@@ -529,18 +531,34 @@ class Spec(BaseModel):
     size: str = PField("", max_length=40)
 
 
-class PurchaseBody(BaseModel):
+class TradeBody(BaseModel):
     date: Date
-    spec: Spec
     party_id: int
-    qty: float = PField(gt=0)
     ref_no: str = REF
     hsn: str = HSN
     remarks: str = REMARKS
 
 
-class SaleBody(PurchaseBody):
-    pass
+class PurchaseLine(BaseModel):
+    spec: Spec
+    qty: float = PField(gt=0, allow_inf_nan=False)
+
+
+class PurchaseBody(TradeBody):
+    lines: list[PurchaseLine] = PField(min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_single_item(cls, data):
+        # Existing clients send the first (and only) item on the header.
+        if isinstance(data, dict) and "lines" not in data:
+            return {**data, "lines": [{"spec": data.get("spec"), "qty": data.get("qty")}]}
+        return data
+
+
+class SaleBody(TradeBody):
+    spec: Spec
+    qty: float = PField(gt=0)
 
 
 class OpeningBody(BaseModel):
@@ -555,6 +573,7 @@ class LabourOutBody(BaseModel):
     date: Date
     vendor_id: int
     spec: Spec
+    expected_item_id: Optional[int] = None
     qty: float = PField(gt=0)
     challan_no: str = REF
     hsn: str = HSN
@@ -617,26 +636,59 @@ def _reset_movements(s: Session, e: Entry) -> set:
 
 
 def write_simple(s: Session, e: Entry, etype: str, b) -> Entry:
-    """Purchase / Sale / Opening: one movement each."""
+    """One movement per item. Check all old and new stock balances together."""
     check_date(b.date)
-    item = resolve_item(s, b.spec)
     e.entry_type, e.date, e.remarks, e.hsn = etype, b.date, b.remarks.strip(), b.hsn.strip()
     if etype in (EntryType.PURCHASE, EntryType.SALE):
         e.party_id = get_party(s, b.party_id).id
         e.ref_no = b.ref_no.strip()
     s.add(e)
     s.flush()
-    old_ids = _reset_movements(s, e)
+    affected = _reset_movements(s, e)
     sign, role = (-1, "OUT") if etype == EntryType.SALE else (1, "IN")
-    s.add(Movement(entry_id=e.id, item_id=item.id, qty=sign * q3(b.qty), role=role))
-    ensure_stock(s, old_ids | {item.id})
+    lines = b.lines if etype == EntryType.PURCHASE else [b]
+    for index, line in enumerate(lines, 1):
+        item = resolve_item(s, line.spec)
+        qty = q3(line.qty)
+        if qty <= 0:
+            bad(f"Item {index}: enter at least 0.001 kg.")
+        affected.add(item.id)
+        s.add(Movement(entry_id=e.id, item_id=item.id, qty=sign * qty, role=role))
+    ensure_stock(s, affected)
     return e
+
+
+def labour_out_item(s: Session, b: LabourOutBody, lot: Optional[LabourLot]) -> Item:
+    """A blank size prefers unsized stock, then a single unambiguous size."""
+    sp = b.spec
+    if b.is_opening or sp.size.strip() or not sp.shape_id:
+        return resolve_item(s, sp)
+    candidates = s.exec(select(Item).where(
+        Item.material_id == sp.material_id, Item.type == sp.stage,
+        Item.shape_id == sp.shape_id, _is(Item.grade_id, sp.grade_id))).all()
+    if not candidates:
+        return resolve_item(s, sp)
+    stock = stock_map(s, [i.id for i in candidates])
+    # The existing movement will be replaced when editing this challan.
+    if lot and not lot.is_opening:
+        stock[lot.item_id] = stock.get(lot.item_id, 0) + lot.qty_out
+    available = [i for i in candidates if stock.get(i.id, 0) > EPS]
+    unsized = next((i for i in available if not i.size_key), None)
+    if unsized:
+        return unsized
+    if len(available) > 1:
+        bad("Several sizes are in stock. Select the size being sent.")
+    if available:
+        return available[0]
+    return resolve_item(s, sp)
 
 
 def write_labour_out(s: Session, e: Entry, b: LabourOutBody, lot: Optional[LabourLot]) -> Entry:
     check_date(b.date)
     vendor = get_vendor(s, b.vendor_id)
-    item = resolve_item(s, b.spec)
+    item = labour_out_item(s, b, lot)
+    if b.expected_item_id is not None and b.expected_item_id != item.id:
+        bad("Available sizes changed. Refresh stock and select the size again.")
     challan = (b.challan_no or "").strip() or next_challan(s)
     dup = s.exec(select(LabourLot).where(func.lower(LabourLot.challan_no) == challan.lower(),
                                          LabourLot.status != LotStatus.CANCELLED)).first()
@@ -775,9 +827,13 @@ def get_entry(entry_id: int, s: Session = Depends(get_session)):
         bad("Entry not found.", 404)
     v = entry_view(s, e)
     form: dict = {"date": e.date.isoformat(), "remarks": e.remarks, "hsn": e.hsn}
-    mv = s.exec(select(Movement).where(Movement.entry_id == e.id)).first()
-    if e.entry_type in (EntryType.PURCHASE, EntryType.SALE, EntryType.OPENING) and mv:
-        form.update(item_id=mv.item_id, spec=item_spec(s.get(Item, mv.item_id)), qty=abs(q3(mv.qty)))
+    if e.entry_type in (EntryType.PURCHASE, EntryType.SALE, EntryType.OPENING):
+        items = {i.id: i for i in s.exec(select(Item).where(Item.id.in_([l["item_id"] for l in v["lines"]])))}
+        lines = [{"spec": item_spec(items[l["item_id"]]), "qty": abs(l["qty"])} for l in v["lines"]]
+        if len(lines) > 1:
+            form["lines"] = lines
+        elif lines:
+            form.update(item_id=v["lines"][0]["item_id"], **lines[0])
         if e.entry_type != EntryType.OPENING:
             form.update(party_id=e.party_id, ref_no=e.ref_no)
     elif e.entry_type == EntryType.LABOUR_OUT:
@@ -808,6 +864,8 @@ def update_entry(entry_id: int, body: dict = Body(...), s: Session = Depends(get
         before = entry_view(s, e)
         t = e.entry_type
         if t == EntryType.PURCHASE:
+            if len(before["lines"]) > 1 and "lines" not in body:
+                bad("Reload the purchase to edit all its items.")
             write_simple(s, e, t, parse(PurchaseBody, body))
         elif t == EntryType.SALE:
             write_simple(s, e, t, parse(SaleBody, body))

@@ -294,3 +294,69 @@ def test_old_flat_item_db_is_reset(tmp_path, monkeypatch):
     assert sqlite3.connect(copy).execute("SELECT name FROM item").fetchall() == [("Brass Rod",)]
     main.reset_flat_item_tables()  # new-shape or already-reset DB: nothing happens
     assert len(list(backups.iterdir())) == 1
+
+
+def test_purchase_multiple_items():
+    _, mat, shape, grade = masters()
+    party = ok(c.post("/api/parties", json={"name": "Multi-line supplier"}))
+    header = {"date": TODAY, "party_id": party["id"], "ref_no": "MULTI-77"}
+    brass = {"material_id": mat["Brass"], "shape_id": shape["Tube"], "stage": "RAW",
+             "grade_id": grade[(mat["Brass"], "70/30")], "size": "Multi A"}
+    copper = {"material_id": mat["Copper"], "shape_id": shape["Rod"], "stage": "FG",
+              "grade_id": grade[(mat["Copper"], "ETP")], "size": "Multi B"}
+    lines = [{"spec": brass, "qty": 12.345}, {"spec": copper, "qty": 7.655}, {"spec": brass, "qty": 1}]
+    url = "/api/entries/purchase"
+    assert c.post(url, json={**header, "lines": []}).status_code == 422
+    err(c.post(url, json={**header, "lines": [lines[0], {"spec": {}, "qty": 1}]}), "select material")
+    assert not ok(c.get("/api/entries?bill_number=MULTI-77"))
+
+    bill = ok(c.post(url, json={**header, "lines": lines}))
+    assert bill["total_qty"] == 21 and len(bill["lines"]) == 3
+    a, b = [line["item_name"] for line in bill["lines"][:2]]
+    assert (stock(a), stock(b)) == (13.345, 7.655)
+    assert ok(c.get(f"/api/entries?bill_number=MULTI-77&material_id={mat['Copper']}")) == [bill]
+    path = f"/api/entries/{bill['id']}"
+    form = ok(c.get(path))["form"]
+    assert form["lines"] == lines
+    err(c.put(path, json={**header, **lines[0]}), "reload")
+    form["lines"].pop()
+    assert ok(c.put(path, json=form))["total_qty"] == 20
+    assert (stock(a), stock(b)) == (12.345, 7.655)
+
+    # Removing a consumed item must roll back changes to the entire bill.
+    sale = ok(c.post("/api/entries/sale", json={**header, "spec": copper, "qty": 2}))
+    err(c.put(path, json={**header, "lines": [lines[0]]}), "not enough stock")
+    err(rm(c, bill["id"]), "not enough stock")
+    assert ok(c.get(path))["form"] == form
+    ok(rm(c, sale["id"]))
+    ok(rm(c, bill["id"]))
+    assert (stock(a), stock(b)) == (0, 0)
+
+
+def test_optional_labour_size():
+    m, mat, shape, grade = masters()
+    spec = {"material_id": mat["Copper"], "shape_id": shape["Strip"], "stage": "RAW",
+            "grade_id": grade[(mat["Copper"], "DLP")]}
+    out = {"date": TODAY, "vendor_id": m["vendors"][0]["id"], "spec": spec, "qty": 4}
+    url = "/api/entries/labour-out"
+
+    def add(size):
+        entry = ok(c.post("/api/entries/opening", json={"date": TODAY, "spec": {**spec, "size": size}, "qty": 6}))
+        return entry["lines"][0]["item_id"]
+
+    only = add("20mm")
+    sent = ok(c.post(url, json=out))
+    assert sent["lines"][0]["item_id"] == only
+    received = ok(c.post("/api/entries/labour-in", json={"date": TODAY, "lot_id": sent["lot_id"],
+                                                        "recv": spec, "recv_qty": 4, "close": True}))
+    assert received["lines"][0]["item_name"] == "Copper Strip · DLP (Finished)"
+    other = add("30mm")
+    err(c.post(url, json=out), "several sizes")
+    unsized = add("")
+    err(c.post(url, json={**out, "expected_item_id": only}), "sizes changed")
+    sent = ok(c.post(url, json={**out, "qty": 6}))
+    assert sent["lines"][0]["item_id"] == unsized
+    assert ok(c.put(f"/api/entries/{sent['id']}", json=out))["lines"][0]["item_id"] == unsized
+    err(c.post(url, json=out), "not enough stock")
+    explicit = ok(c.post(url, json={**out, "spec": {**spec, "size": "30 mm"}}))
+    assert explicit["lines"][0]["item_id"] == other
