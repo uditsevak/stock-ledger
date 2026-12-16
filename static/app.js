@@ -93,6 +93,11 @@ async function api(method, url, body) {
   return data;
 }
 
+function blankLedgerFilters(item_id = null) {
+  return { entry_type: '', date_from: '', date_to: '', q: '', item_id,
+    material_id: null, party_id: null, vendor_id: null, include_deleted: false };
+}
+
 document.addEventListener('alpine:init', () => {
   stampSpecBlocks();
   Alpine.data('app', () => ({
@@ -109,7 +114,7 @@ document.addEventListener('alpine:init', () => {
     // stock
     stock: { items: [], with_vendors: [] }, stockTab: 'RAW', stockQ: '', hideZero: true,
     // ledger
-    ledger: [], lf: { entry_type: '', date_from: '', date_to: '', q: '', item_id: null, include_deleted: false },
+    ledger: [], lf: blankLedgerFilters(), ledgerRequest: 0,
     del: null,  // { entry, reason } while the delete sheet is open
     backupStatus: null,
     entry: null,
@@ -210,7 +215,7 @@ document.addEventListener('alpine:init', () => {
       } catch (e) { this.showError(e); }
       this.route = r;
     },
-    nav(n) { if (n[0] === 'ledger' && this.route !== 'ledger') this.lf = { entry_type: '', date_from: '', date_to: '', q: '', item_id: null, include_deleted: false }; this.go(n[1]); },
+    nav(n) { if (n[0] === 'ledger' && this.route !== 'ledger') this.lf = blankLedgerFilters(); this.go(n[1]); },
     navOn(n) { return this.route === n[0] || (n[0] === 'ledger' && this.route === 'entry') || (n[0] === 'reports' && this.route === 'report'); },
     get title() {
       const t = ROUTE_TYPE[this.route];
@@ -470,15 +475,49 @@ document.addEventListener('alpine:init', () => {
       return Object.entries(by).map(([name, lots]) => ({ name, lots, total: r3(lots.reduce((s, l) => s + l.pending, 0)) }));
     },
     get withVendorTotal() { return r3(this.stock.with_vendors.reduce((s, l) => s + l.pending, 0)); },
-    openItemLedger(i) { this.lf = { entry_type: '', date_from: '', date_to: '', q: '', item_id: i.id, include_deleted: false }; this.go('#/ledger'); },
+    openItemLedger(i) { this.lf = blankLedgerFilters(i.id); this.go('#/ledger'); },
 
     // ------------------------------------------------ ledger
+    get ledgerFields() {
+      const type = this.lf.entry_type;
+      return [
+        { key: 'party_id', label: 'Party', rows: this.meta.parties, types: ['PURCHASE', 'SALE'] },
+        { key: 'vendor_id', label: 'Vendor', rows: this.meta.vendors, types: ['LABOUR_OUT', 'LABOUR_IN'] },
+        { key: 'material_id', label: 'Material', rows: this.meta.materials },
+        { key: 'item_id', label: 'Stock item', rows: this.meta.items },
+      ].filter((f) => !type || !f.types || f.types.includes(type));
+    },
+    pickLedgerField(field) {
+      const options = field.rows
+        .filter((r) => field.key !== 'item_id' || !this.lf.material_id || r.material_id === this.lf.material_id)
+        .map((r) => ({ id: r.id, label: r.name, group: '', sub: r.gstin || r.phone }));
+      this.openSheet({ title: 'Select ' + field.label.toLowerCase(), options, groups: [''],
+        empty: 'No matches found.', onPick: (id) => this.setLf(field.key, id) });
+    },
     async loadLedger() {
+      const request = ++this.ledgerRequest;
       const p = new URLSearchParams();
       for (const [k, v] of Object.entries(this.lf)) if (v) p.set(k, v);
-      this.ledger = await api('GET', `/api/entries?${p}`);
+      const rows = await api('GET', `/api/entries?${p}`);
+      if (request === this.ledgerRequest) this.ledger = rows;
     },
-    setLf(k, v) { this.lf[k] = v; this.loadLedger().catch((e) => this.showError(e)); },
+    updateLedger(changes) {
+      Object.assign(this.lf, changes);
+      this.loadLedger().catch((e) => this.showError(e));
+    },
+    setLf(k, v) {
+      // A transaction can have a party or a labour vendor, never both.
+      if (v && k === 'party_id') this.lf.vendor_id = null;
+      if (v && k === 'vendor_id') this.lf.party_id = null;
+      if (k === 'entry_type') {
+        this.lf.entry_type = v;
+        for (const key of ['party_id', 'vendor_id']) {
+          if (!this.ledgerFields.some((f) => f.key === key)) this.lf[key] = null;
+        }
+      }
+      if (k === 'material_id' && v && this.item(this.lf.item_id)?.material_id !== v) this.lf.item_id = null;
+      this.updateLedger({ [k]: v });
+    },
     get ledgerGroups() {
       const g = [];
       for (const e of this.ledger) {
