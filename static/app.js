@@ -52,6 +52,18 @@ const sizeKey = (s) => (s || '').trim().replace(/\s+/g, '').toLowerCase().replac
 // stage: RAW / FG (Finished). Raw and Finished of the same material/type/grade/size are separate stock.
 const blankSpec = (stage = null) => ({ stage, material_id: null, shape_id: null, grade_id: null, size: '' });
 
+// The shared material picker edits the active row. Keep all rows in bill order.
+const purchaseLine = () => ({ spec: blankSpec('RAW'), qty: '' });
+function purchaseForm(header, lines = [purchaseLine()]) {
+  return {
+    ...header, lines, active: 0,
+    get spec() { return this.lines[this.active].spec; },
+    set spec(value) { this.lines[this.active].spec = value; },
+    get qty() { return this.lines[this.active].qty; },
+    set qty(value) { this.lines[this.active].qty = value; },
+  };
+}
+
 // index.html has one copy of the Material / Type / Grade / Size block (#spec-tpl). Before Alpine
 // starts, stamp it into every <div data-spec="spec|recv">, with $K naming the form field it fills.
 function stampSpecBlocks() {
@@ -193,7 +205,8 @@ document.addEventListener('alpine:init', () => {
         if (r === 'edit') {
           const e = await api('GET', `/api/entries/${this.param}`);
           const rr = TYPES[e.entry_type].route;
-          this.form = { ...this.blankForm(rr), ...e.form, spec: { ...blankSpec(), ...e.form.spec } };
+          this.form = rr === 'purchase' ? purchaseForm(e.form, e.form.lines || [{ spec: e.form.spec, qty: e.form.qty }])
+            : { ...this.blankForm(rr), ...e.form, spec: { ...blankSpec(), ...e.form.spec } };
           const takes = e.entry_type === 'SALE' || (e.entry_type === 'LABOUR_OUT' && !e.form.is_opening);
           this._origFor = { id: e.id, item_id: e.form.item_id, qty: takes ? e.form.qty : 0 };
           this.editId = e.id;
@@ -235,9 +248,9 @@ document.addEventListener('alpine:init', () => {
 
     blankForm(r) {
       const date = this.meta.today, raw = blankSpec('RAW');
+      if (r === 'purchase') return purchaseForm({ date, party_id: null, ref_no: '', hsn: '', remarks: '', recv: blankSpec() });
       // every form carries spec + recv, so a form template still on screen during a route change never reads undefined
       return { spec: blankSpec(), recv: blankSpec(), ...{
-        purchase: { date, spec: raw, party_id: null, qty: '', ref_no: '', hsn: '', remarks: '' },
         sale: { date, spec: blankSpec('FG'), party_id: null, qty: '', ref_no: '', hsn: '', remarks: '' },
         opening: { date, spec: blankSpec(), qty: '', hsn: '', remarks: '' },  // no default: say which on purpose
         'labour-out': { date, vendor_id: null, spec: raw, qty: '', challan_no: '', hsn: '', remarks: '', is_opening: false },
@@ -266,13 +279,13 @@ document.addEventListener('alpine:init', () => {
     },
     // outgoing = stock must be there, so show what is in stock
     specOut(k) { return k === 'spec' && (this.route === 'sale' || (this.route === 'labour-out' && !this.form.is_opening)); },
-    specMissing(k, what = 'material') {
-      const f = this.form[k], m = this.specMat(k);
+    specMissing(k, what = 'material', f = this.form[k]) {
+      const m = this.mat(f.material_id);
       if (!m) return `Select ${what}.`;
       if (m.is_scrap) return '';
       if (!f.stage) return `Select Raw or Finished for ${m.name}.`;
       if (!f.shape_id) return `Select type (tube, rod, sheet or strip) for ${m.name}.`;
-      if (!f.grade_id && this.specGrades(k).length) return `Select ${m.name} grade.`;
+      if (!f.grade_id && this.meta.grades.some((g) => g.material_id === f.material_id && g.active)) return `Select ${m.name} grade.`;
       return '';
     },
     // the stock line this choice points at, if it exists yet
@@ -392,6 +405,42 @@ document.addEventListener('alpine:init', () => {
       return 'bg-zinc-50 text-zinc-600 ring-zinc-500/20';
     },
 
+    // ------------------------------------------------ purchase items
+    get purchaseTotal() {
+      return r3((this.form.lines || []).reduce((sum, line) => sum + r3(line.qty), 0));
+    },
+    purchaseName({ spec: s }) {
+      const material = this.mat(s.material_id);
+      if (!material) return 'New item';
+      if (material.is_scrap) return material.name;
+      const type = this.meta.shapes.find((t) => t.id === s.shape_id);
+      const grade = this.meta.grades.find((g) => g.id === s.grade_id);
+      return [[material.name, type?.name].join(' ').trim(), grade?.name, s.size, ITEM_TYPES[s.stage]].filter(Boolean).join(' · ');
+    },
+    purchaseError(line) {
+      return this.specMissing('spec', 'material', line.spec) || (r3(line.qty) > 0 ? '' : 'Enter at least 0.001 kg.');
+    },
+    selectPurchaseLine(index) {
+      this.form.active = index;
+      this.$nextTick(() => this.$refs.purchaseEditor?.scrollIntoView({ block: 'start' }));
+    },
+    addPurchaseLine() {
+      const f = this.form, error = this.purchaseError(f.lines[f.active]);
+      if (error) return this.notify(error, 'err');
+      f.lines.push(purchaseLine());
+      this.selectPurchaseLine(f.lines.length - 1);
+    },
+    removePurchaseLine() {
+      const f = this.form, index = f.active;
+      if (f.lines.length < 2 || ((f.spec.material_id || f.qty) && !confirm('Remove this item from the purchase?'))) return;
+      f.active = Math.max(0, index - 1);
+      f.lines.splice(index, 1);
+    },
+    summaryLines(e) {
+      if (e.entry_type !== 'PURCHASE' || e.lines.length < 2) return e.lines;
+      return [{ item_name: e.lines.length + ' items', qty: e.total_qty, unit: 'kg' }];
+    },
+
     // ------------------------------------------------ save
     async save() {
       const r = this.route, f = { ...this.form };
@@ -409,10 +458,20 @@ document.addEventListener('alpine:init', () => {
               !confirm(`Close challan with nothing received? All ${num(this.lot.pending)} kg will be counted as burn.`)) return;
           if (f.close && this.li.warn &&
               !confirm(`Burn is ${this.li.burnPct}% (${num(this.li.burn)} kg). That's higher than usual. Save anyway?`)) return;
+        } else if (r === 'purchase') {
+          if (!f.party_id) throw new Error('Select party.');
+          for (const [i, line] of f.lines.entries()) {
+            const error = this.purchaseError(line);
+            if (error) {
+              this.selectPurchaseLine(i);
+              throw new Error(`Item ${i + 1}: ${error}`);
+            }
+          }
+          delete f.spec; delete f.qty; delete f.active; delete f.item_id;
         } else {
           if (r === 'labour-out' && !f.vendor_id) throw new Error('Select vendor.');
           if (this.specMissing('spec')) throw new Error(this.specMissing('spec'));
-          if ((r === 'purchase' || r === 'sale') && !f.party_id) throw new Error('Select party.');
+          if (r === 'sale' && !f.party_id) throw new Error('Select party.');
           f.qty = +f.qty;
           if (!(f.qty > 0)) throw new Error('Enter quantity.');
           if (this.specOut('spec')) {
@@ -440,13 +499,13 @@ document.addEventListener('alpine:init', () => {
     async again() {
       const r = this.route, keepDate = this.form.date, keepVendor = this.lotVendor;
       this.saved = null; this.editId = null;
+      this.form = this.blankForm(r);
+      this.form.date = keepDate;
       if (r === 'labour-in') {
-        this.form = { ...this.blankForm(r), date: keepDate };
         this.lot = null;
         this.lotStep = keepVendor && this.lotsFor(keepVendor.id).length ? 'lots' : 'vendor';
-      } else {
-        this.form = { ...this.blankForm(r), date: keepDate };
-        if (r === 'labour-out') this.form.challan_no = (await api('GET', '/api/labour/next-challan')).challan_no;
+      } else if (r === 'labour-out') {
+        this.form.challan_no = (await api('GET', '/api/labour/next-challan')).challan_no;
       }
       if (location.hash.startsWith('#/edit')) location.hash = `#/${r}`;
       window.scrollTo(0, 0);
